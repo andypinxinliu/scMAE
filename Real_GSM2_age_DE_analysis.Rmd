@@ -1,0 +1,495 @@
+---
+title: "Real GSM2 F age 40 vs 60 DE analysis"
+output: html_document
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+---
+
+Same pipeline as `Real_GSM_age_DE_analysis.Rmd`, but using `real_world_dataset/GSM2` and saving outputs under `real_world_results/GSM2_F_age40_vs60`.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+library(Seurat)
+library(Matrix)
+library(ggplot2)
+library(enrichR)
+library(VennDiagram)
+library(dplyr)
+library(here)
+library(DESeq2)
+```
+
+## 1. Project and data paths
+
+```{r}
+# Root of the project (this Rmd is inside the project root)
+here::i_am("Real_GSM2_age_DE_analysis.Rmd")
+project_root <- here::here()
+
+# GSM2 real-world dataset paths
+gsm_root2  <- file.path(project_root, "real_world_dataset", "GSM2")
+group1_dir <- file.path(gsm_root2, "F_age_40")  # female age 40
+group2_dir <- file.path(gsm_root2, "F_age_60")  # female age 60
+
+group1_dir
+group2_dir
+```
+
+> Adjust `group1_dir` / `group2_dir` above if your folder names differ.
+
+## 2. Load GSM2 data and create Seurat objects
+
+```{r}
+# Helper to read a 10x-like folder where files may be prefixed
+read_10x_prefixed <- function(dir) {
+  mtx  <- list.files(dir, pattern = "matrix\\.mtx(\\.gz)?$", full.names = TRUE)
+  bar  <- list.files(dir, pattern = "barcodes\\.tsv(\\.gz)?$", full.names = TRUE)
+  feat <- list.files(dir, pattern = "(features|genes)\\.tsv(\\.gz)?$", full.names = TRUE)
+  
+  if (length(mtx) == 0 || length(bar) == 0 || length(feat) == 0) {
+    stop("Could not find matrix/barcodes/features files in: ", dir)
+  }
+  
+  message("Using files in ", dir, ":\n  mtx = ", basename(mtx[1]),
+          "\n  barcodes = ", basename(bar[1]),
+          "\n  features = ", basename(feat[1]))
+  
+  ReadMtx(mtx = mtx[1], cells = bar[1], features = feat[1])
+}
+
+# Read 10x matrices for the two groups (female 40 vs 60)
+age40_counts <- read_10x_prefixed(group1_dir)
+age60_counts <- read_10x_prefixed(group2_dir)
+
+age40 <- CreateSeuratObject(
+  counts = age40_counts,
+  assay = "RNA",
+  min.cells = 3,
+  min.features = 200,
+  project = "F_age_40"
+)
+
+age60 <- CreateSeuratObject(
+  counts = age60_counts,
+  assay = "RNA",
+  min.cells = 3,
+  min.features = 200,
+  project = "F_age_60"
+)
+
+# Annotate age group
+age40$age_group <- "40"
+age60$age_group <- "60"
+
+age40
+age60
+```
+
+## 3. Merge, QC, and preprocessing
+
+```{r}
+# Merge into a single object (Female 40 vs 60)
+combined <- merge(
+  x = age40,
+  y = age60,
+  add.cell.ids = c("F_age_40", "F_age_60"),
+  merge.data = TRUE
+)
+
+# Join layers if present
+combined <- JoinLayers(combined)
+
+# QC metrics
+combined[["percent.mito"]] <- PercentageFeatureSet(combined, pattern = "^MT-")
+
+VlnPlot(
+  combined,
+  features = c("nFeature_RNA", "nCount_RNA", "percent.mito"),
+  group.by = "age_group",
+  ncol = 3,
+  pt.size = 0.1
+)
+
+# Simple QC filtering (tune thresholds as needed)
+combined_qc <- subset(
+  combined,
+  subset =
+    percent.mito < 20 &
+    nFeature_RNA > 200 &
+    nCount_RNA < 50000
+)
+
+combined_qc
+table(combined_qc$age_group)
+```
+
+### Normalization, variable features, PCA, clustering, UMAP
+
+```{r}
+DefaultAssay(combined_qc) <- "RNA"
+
+combined_qc <- NormalizeData(combined_qc)
+combined_qc <- FindVariableFeatures(combined_qc, selection.method = "vst", nfeatures = 2000)
+combined_qc <- ScaleData(combined_qc)
+combined_qc <- RunPCA(combined_qc, features = VariableFeatures(combined_qc))
+
+combined_qc <- FindNeighbors(combined_qc, dims = 1:20)
+combined_qc <- FindClusters(combined_qc, resolution = 0.5)
+combined_qc <- RunUMAP(combined_qc, dims = 1:20)
+
+# UMAP per group: Female 40 vs Female 60, and save to results dir
+cells_40 <- WhichCells(combined_qc, expression = age_group == "40")
+cells_60 <- WhichCells(combined_qc, expression = age_group == "60")
+
+umap_out_dir <- file.path(project_root, "real_world_results", "GSM2_F_age40_vs60")
+dir.create(umap_out_dir, showWarnings = FALSE, recursive = TRUE)
+
+if (length(cells_40) > 0) {
+  p40 <- DimPlot(
+    combined_qc,
+    reduction = "umap",
+    group.by = "seurat_clusters",
+    cells = cells_40,
+    label = TRUE,
+    pt.size = 0.5
+  ) + ggtitle("Female 40")
+  print(p40)
+  ggsave(filename = file.path(umap_out_dir, "UMAP_Female_40.png"), plot = p40, width = 6, height = 5)
+} else {
+  plot.new(); title("Female 40"); text(0.5, 0.5, "No cells with age_group = '40'")
+}
+
+if (length(cells_60) > 0) {
+  p60 <- DimPlot(
+    combined_qc,
+    reduction = "umap",
+    group.by = "seurat_clusters",
+    cells = cells_60,
+    label = TRUE,
+    pt.size = 0.5
+  ) + ggtitle("Female 60")
+  print(p60)
+  ggsave(filename = file.path(umap_out_dir, "UMAP_Female_60.png"), plot = p60, width = 6, height = 5)
+} else {
+  plot.new(); title("Female 60"); text(0.5, 0.5, "No cells with age_group = '60'")
+}
+```
+
+## 3b. Export for scVI/scMAE (GSM2)
+
+```{r}
+out_dir <- file.path(project_root, "real_world_results", "GSM2_F_age40_vs60")
+export_for_scvi_dir <- file.path(out_dir, "export_for_scvi")
+dir.create(export_for_scvi_dir, showWarnings = FALSE, recursive = TRUE)
+
+safe_writeMM <- function(x, file) {
+  if (!inherits(x, "Matrix")) x <- as(x, "Matrix")
+  Matrix::writeMM(x, file)
+}
+
+counts   <- GetAssayData(combined_qc, slot = "counts", assay = "RNA")
+data_norm <- GetAssayData(combined_qc, slot = "data", assay = "RNA")
+safe_writeMM(counts, file.path(export_for_scvi_dir, "raw_counts.mtx"))
+safe_writeMM(data_norm, file.path(export_for_scvi_dir, "normalized_data.mtx"))
+
+write.csv(data.frame(gene = rownames(counts)),
+          file.path(export_for_scvi_dir, "gene_names.csv"), row.names = FALSE, quote = FALSE)
+write.csv(data.frame(cell = colnames(counts)),
+          file.path(export_for_scvi_dir, "cell_names.csv"), row.names = FALSE, quote = FALSE)
+
+meta <- data.frame(
+  cell = colnames(combined_qc),
+  group = as.character(combined_qc$age_group),
+  stringsAsFactors = FALSE
+)
+write.csv(meta, file.path(export_for_scvi_dir, "simple_metadata.csv"), row.names = FALSE)
+cat("Exported for scVI/scMAE to:", export_for_scvi_dir, "\n")
+cat("Next: run  python run_scvi_analysis_GSM.py --export-dir", export_for_scvi_dir, "--output-dir", out_dir, "\n")
+```
+
+## 4. Differential expression: age 50 vs age 25 (GSM2)
+
+```{r}
+Idents(combined_qc) <- combined_qc$age_group
+levels(Idents(combined_qc))
+
+group1 <- "40"
+group2 <- "60"
+```
+
+```{r}
+de.wilcox <- FindMarkers(combined_qc, ident.1 = group1, ident.2 = group2, test.use = "wilcox")
+reject.wilcox <- which(de.wilcox$p_val_adj <= 0.05)
+de.negbinom <- FindMarkers(combined_qc, ident.1 = group1, ident.2 = group2, test.use = "negbinom")
+reject.negbinom <- which(de.negbinom$p_val_adj <= 0.05)
+de.poisson <- FindMarkers(combined_qc, ident.1 = group1, ident.2 = group2, test.use = "poisson")
+reject.poisson <- which(de.poisson$p_val_adj <= 0.05)
+de.LR <- FindMarkers(combined_qc, ident.1 = group1, ident.2 = group2, test.use = "LR")
+reject.LR <- which(de.LR$p_val_adj <= 0.05)
+de.MAST <- FindMarkers(combined_qc, ident.1 = group1, ident.2 = group2, test.use = "MAST")
+reject.MAST <- which(de.MAST$p_val_adj <= 0.05)
+```
+
+```{r}
+# DESeq2: subsample cells to avoid memory limit
+max_cells_per_group <- 500
+set.seed(12345)
+cells_g1 <- colnames(combined_qc)[combined_qc$age_group == group1]
+cells_g2 <- colnames(combined_qc)[combined_qc$age_group == group2]
+n1 <- min(length(cells_g1), max_cells_per_group)
+n2 <- min(length(cells_g2), max_cells_per_group)
+cells_g1 <- sample(cells_g1, n1)
+cells_g2 <- sample(cells_g2, n2)
+cells_sub <- c(cells_g1, cells_g2)
+combined_ds <- combined_qc[, cells_sub]
+
+counts_mat <- as.matrix(GetAssayData(combined_ds, slot = "counts", assay = "RNA"))
+meta_df <- data.frame(age_group = combined_ds$age_group)
+rownames(meta_df) <- colnames(counts_mat)
+
+dds <- DESeqDataSetFromMatrix(countData = counts_mat,
+                              colData = meta_df,
+                              design = ~ age_group)
+dds <- estimateSizeFactors(dds, type = "poscounts")
+dds <- DESeq(dds, fitType = "local")
+res <- results(dds, contrast = c("age_group", group1, group2))
+
+de.DESeq2 <- as.data.frame(res)
+de.DESeq2$gene <- rownames(de.DESeq2)
+de.DESeq2$p_val <- de.DESeq2$pvalue
+de.DESeq2$p_val_adj <- de.DESeq2$padj
+de.DESeq2$avg_log2FC <- de.DESeq2$log2FoldChange
+rownames(de.DESeq2) <- de.DESeq2$gene
+
+reject.DESeq2 <- which(!is.na(de.DESeq2$p_val_adj) & de.DESeq2$p_val_adj <= 0.05)
+
+sapply(
+  list(
+    wilcox   = reject.wilcox,
+    negbinom = reject.negbinom,
+    poisson  = reject.poisson,
+    LR       = reject.LR,
+    MAST     = reject.MAST,
+    DESeq2   = reject.DESeq2
+  ),
+  length
+)
+```
+
+## 5. Export significant DE genes (GSM2)
+
+```{r}
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+write.csv(de.wilcox[reject.wilcox, ],   file.path(out_dir, "DE_wilcox_sig.csv"))
+write.csv(de.negbinom[reject.negbinom, ], file.path(out_dir, "DE_negbinom_sig.csv"))
+write.csv(de.poisson[reject.poisson, ],  file.path(out_dir, "DE_poisson_sig.csv"))
+write.csv(de.LR[reject.LR, ],            file.path(out_dir, "DE_LR_sig.csv"))
+write.csv(de.MAST[reject.MAST, ],        file.path(out_dir, "DE_MAST_sig.csv"))
+if (length(reject.DESeq2) > 0)
+  write.csv(de.DESeq2[reject.DESeq2, ], file.path(out_dir, "DE_DESeq2_sig.csv"))
+```
+
+## 6. Venn diagrams (GSM2)
+
+```{r}
+genes_wilcox   <- rownames(de.wilcox)[reject.wilcox]
+genes_negbinom <- rownames(de.negbinom)[reject.negbinom]
+genes_poisson  <- rownames(de.poisson)[reject.poisson]
+genes_LR       <- rownames(de.LR)[reject.LR]
+genes_MAST     <- rownames(de.MAST)[reject.MAST]
+genes_DESeq2   <- if (length(reject.DESeq2) > 0) rownames(de.DESeq2)[reject.DESeq2] else character(0)
+
+df_scvi_full  <- NULL
+df_scmae_full <- NULL
+if (file.exists(file.path(out_dir, "DE_scVI_full.csv"))) {
+  df_scvi_full <- read.csv(file.path(out_dir, "DE_scVI_full.csv"))
+  if (!"bayes_factor" %in% names(df_scvi_full)) df_scvi_full <- NULL
+}
+if (file.exists(file.path(out_dir, "DE_scMAE_full.csv"))) {
+  df_scmae_full <- read.csv(file.path(out_dir, "DE_scMAE_full.csv"))
+  if (!"bayes_factor" %in% names(df_scmae_full)) df_scmae_full <- NULL
+}
+
+bf_thresholds <- c(0.5, 1, 2, 3)
+# BF threshold for the two 5-method Venns and region gene lists (for enrichment)
+bf_venn <- 1
+genes_scVI  <- if (!is.null(df_scvi_full))  as.character(df_scvi_full$gene[df_scvi_full$bayes_factor > bf_venn])  else character(0)
+genes_scMAE <- if (!is.null(df_scmae_full)) as.character(df_scmae_full$gene[df_scmae_full$bayes_factor > bf_venn]) else character(0)
+```
+
+Helper to get gene names for each Venn region (for later enrichment): each region = genes in exactly one subset of methods.
+
+```{r}
+get_venn_region_genes <- function(set_list) {
+  set_names <- names(set_list)
+  n <- length(set_names)
+  all_genes <- unique(unlist(set_list, use.names = FALSE))
+  if (length(all_genes) == 0) return(structure(list(), names = character(0)))
+  in_set <- matrix(FALSE, length(all_genes), n)
+  colnames(in_set) <- set_names
+  for (j in seq_len(n)) in_set[, j] <- all_genes %in% set_list[[j]]
+  region_keys <- apply(in_set, 1, function(x) paste(set_names[x], collapse = "_"))
+  out <- split(all_genes, region_keys)
+  out[order(names(out))]
+}
+```
+
+Venn 1: scVI, scMAE + Wilcox, negbinom, DESeq2 (5 methods). Venn 2: scVI, scMAE + LR, MAST, poisson (5 methods). Store each region's gene list for enrichment.
+
+```{r}
+if (!is.null(df_scvi_full) || !is.null(df_scmae_full)) {
+  set_list_1 <- list(
+    scVI     = genes_scVI,
+    scMAE    = genes_scMAE,
+    Wilcox   = genes_wilcox,
+    negbinom = genes_negbinom,
+    DESeq2   = genes_DESeq2
+  )
+  venn.diagram(
+    x = set_list_1,
+    filename = file.path(out_dir, "Venn1_scVI_scMAE_Wilcox_negbinom_DESeq2.png"),
+    col = "black",
+    fill = c("steelblue", "darkred", "dodgerblue", "goldenrod1", "skyblue4"),
+    alpha = 0.5,
+    cat.col = c("steelblue", "darkred", "dodgerblue", "goldenrod1", "skyblue4"),
+    cat.cex = 0.8,
+    cat.fontface = "bold",
+    margin = 0.05
+  )
+  regions_venn1 <- get_venn_region_genes(set_list_1)
+  venn1_genes_dir <- file.path(out_dir, "venn1_region_genes")
+  dir.create(venn1_genes_dir, showWarnings = FALSE, recursive = TRUE)
+  for (nm in names(regions_venn1)) {
+    safe_nm <- gsub("[^A-Za-z0-9_]", "_", nm)
+    write.csv(data.frame(gene = regions_venn1[[nm]]),
+              file.path(venn1_genes_dir, paste0("region_", safe_nm, ".csv")),
+              row.names = FALSE)
+  }
+  cat("Venn 1: ", length(regions_venn1), " regions saved to ", venn1_genes_dir, "\n", sep = "")
+
+  set_list_2 <- list(
+    scVI    = genes_scVI,
+    scMAE   = genes_scMAE,
+    LR      = genes_LR,
+    MAST    = genes_MAST,
+    poisson = genes_poisson
+  )
+  venn.diagram(
+    x = set_list_2,
+    filename = file.path(out_dir, "Venn2_scVI_scMAE_LR_MAST_poisson.png"),
+    col = "black",
+    fill = c("steelblue", "darkred", "seagreen3", "orchid3", "darkorange1"),
+    alpha = 0.5,
+    cat.col = c("steelblue", "darkred", "seagreen3", "orchid3", "darkorange1"),
+    cat.cex = 0.8,
+    cat.fontface = "bold",
+    margin = 0.05
+  )
+  regions_venn2 <- get_venn_region_genes(set_list_2)
+  venn2_genes_dir <- file.path(out_dir, "venn2_region_genes")
+  dir.create(venn2_genes_dir, showWarnings = FALSE, recursive = TRUE)
+  for (nm in names(regions_venn2)) {
+    safe_nm <- gsub("[^A-Za-z0-9_]", "_", nm)
+    write.csv(data.frame(gene = regions_venn2[[nm]]),
+              file.path(venn2_genes_dir, paste0("region_", safe_nm, ".csv")),
+              row.names = FALSE)
+  }
+  cat("Venn 2: ", length(regions_venn2), " regions saved to ", venn2_genes_dir, "\n", sep = "")
+} else {
+  regions_venn1 <- list()
+  regions_venn2 <- list()
+  cat("GSM2: DE_scVI_full.csv or DE_scMAE_full.csv not found; skipping 5-method Venns and region genes.\n")
+}
+```
+
+Legacy Venns (conventional-only).
+
+```{r}
+venn.diagram(
+  x = list(
+    Wilcox   = genes_wilcox,
+    negbinom = genes_negbinom,
+    Poisson  = genes_poisson,
+    LR       = genes_LR,
+    MAST     = genes_MAST
+  ),
+  filename = file.path(out_dir, "Venn_GSM2_five_methods.png"),
+  col = "black",
+  fill = c("dodgerblue", "goldenrod1", "darkorange1", "seagreen3", "orchid3"),
+  alpha = 0.5,
+  cat.col = c("dodgerblue", "goldenrod1", "darkorange1", "seagreen3", "orchid3"),
+  cat.cex = 0.8,
+  cat.fontface = "bold",
+  margin = 0.05
+)
+
+venn.diagram(
+  x = list(
+    Wilcox   = genes_wilcox,
+    negbinom = genes_negbinom,
+    LR       = genes_LR,
+    MAST     = genes_MAST,
+    DESeq2   = genes_DESeq2
+  ),
+  filename = file.path(out_dir, "Venn_GSM2_with_DESeq2.png"),
+  col = "black",
+  fill = c("dodgerblue", "goldenrod1", "seagreen3", "orchid3", "skyblue4"),
+  alpha = 0.5,
+  cat.col = c("dodgerblue", "goldenrod1", "seagreen3", "orchid3", "skyblue4"),
+  cat.cex = 0.8,
+  cat.fontface = "bold",
+  margin = 0.05
+)
+
+venn.diagram(
+  x = list(
+    Wilcox   = genes_wilcox,
+    negbinom = genes_negbinom,
+    DESeq2   = genes_DESeq2
+  ),
+  filename = file.path(out_dir, "Venn_GSM2_wilcox_negbinom_DESeq2.png"),
+  col = "black",
+  fill = c("dodgerblue", "darkorange1", "orchid3"),
+  alpha = 0.5,
+  cat.col = c("dodgerblue", "darkorange1", "orchid3"),
+  cat.cex = 0.8,
+  cat.fontface = "bold",
+  margin = 0.05
+)
+```
+
+```{r}
+if (!is.null(df_scvi_full) || !is.null(df_scmae_full)) {
+  for (bf in bf_thresholds) {
+    genes_scVI  <- if (!is.null(df_scvi_full))  as.character(df_scvi_full$gene[df_scvi_full$bayes_factor > bf])  else character(0)
+    genes_scMAE <- if (!is.null(df_scmae_full)) as.character(df_scmae_full$gene[df_scmae_full$bayes_factor > bf]) else character(0)
+    suffix <- gsub("\\.", "_", paste0("bf", bf))
+    cat("GSM2 BF >", bf, ": scVI", length(genes_scVI), "genes, scMAE", length(genes_scMAE), "genes\n")
+    venn.diagram(
+      x = list(Wilcox = genes_wilcox, MAST = genes_MAST, scVI = genes_scVI, scMAE = genes_scMAE),
+      filename = file.path(out_dir, paste0("Venn_GSM2_wilcox_MAST_scVI_scMAE_", suffix, ".png")),
+      col = "black",
+      fill = c("dodgerblue", "orchid3", "steelblue", "darkred"),
+      alpha = 0.5,
+      cat.col = c("dodgerblue", "orchid3", "steelblue", "darkred"),
+      cat.cex = 0.8,
+      cat.fontface = "bold",
+      margin = 0.05
+    )
+    venn.diagram(
+      x = list(scVI = genes_scVI, scMAE = genes_scMAE, DESeq2 = genes_DESeq2),
+      filename = file.path(out_dir, paste0("Venn_GSM2_scVI_scMAE_DESeq2_", suffix, ".png")),
+      col = "black",
+      fill = c("steelblue", "darkred", "orchid3"),
+      alpha = 0.5,
+      cat.col = c("steelblue", "darkred", "orchid3"),
+      cat.cex = 0.8,
+      cat.fontface = "bold",
+      margin = 0.05
+    )
+  }
+} else {
+  cat("GSM2: DE_scVI_full.csv or DE_scMAE_full.csv not found; skipping scVI/scMAE Venns.\n")
+}
+```

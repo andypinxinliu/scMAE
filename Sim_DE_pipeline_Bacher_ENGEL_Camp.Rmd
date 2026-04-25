@@ -1,0 +1,1252 @@
+---
+title: "runner"
+output: html_document
+date: "2026-01-06"
+---
+
+```{r setup, include=FALSE}
+# ============================================================
+# Dongmei-style DE Analysis Pipeline - Multi-Dataset Version
+# With scVI/scMAE Export, Integration Support, Checkpointing,
+# and DE Results Storage for Comparison
+# ============================================================
+
+# Clear environment
+rm(list = ls())
+
+# Load required libraries
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(pROC)
+  library(reshape2)
+  library(PRROC)
+  library(stringr)
+  library(Matrix)
+})
+
+# ============================================================
+# USER CONFIGURATION
+# ============================================================
+
+# Your project root
+project_root <- "/Users/pinxinliu/Downloads/scMAE_2025"
+
+# Output root
+out_root <- file.path(project_root, "outputs_dongmei_style")
+dir.create(out_root, showWarnings = FALSE, recursive = TRUE)
+
+# Dataset configurations
+DATASETS <- list(
+  Bacher = list(
+    base_dir = file.path(project_root, "Bacher"),
+    num_cells_per_condition = 2000  # Cells in each condition (A and B)
+  ),
+  
+  ENGEL = list(
+    base_dir = file.path(project_root, "ENGEL"),
+    num_cells_per_condition = 2000
+  ),
+  
+  Camp = list(
+    base_dir = file.path(project_root, "Camp"),
+    num_cells_per_condition = 2000
+  )
+)
+
+# DE methods to test (6 methods from Seurat)
+methods_to_test <- c("wilcox", "negbinom", "poisson", "LR", "MAST", "DESeq2")
+
+# Metrics to calculate
+metric_names <- c("Sparsity", "TotalRejection", "FDR", "Sensitivity", 
+                  "Specificity", "Accuracy", "AUC", "AUPRC")
+
+# Export data for scVI and scMAE?
+EXPORT_SCVI <- TRUE
+
+# Save DE results for comparison?
+SAVE_DE_RESULTS <- TRUE
+
+# Plot-only mode: if TRUE, do NOT rerun DE/metrics.
+# Instead, load existing metric CSVs and regenerate plots only.
+PLOT_ONLY_MODE <- TRUE
+
+# Checkpoint/Resume configuration
+CHECK_EXISTING_RESULTS <- TRUE  # Check if settings already processed and skip
+FORCE_REPROCESS <- FALSE        # If TRUE, reprocess even if results exist
+
+# Method colors for plotting (including scVI and scMAE)
+method_colors <- c(
+  "wilcox" = "lightblue", 
+  "negbinom" = "lightcoral", 
+  "poisson" = "lightcyan", 
+  "LR" = "orange", 
+  "MAST" = "purple", 
+  "DESeq2" = "turquoise",
+  "scVI" = "darkblue",
+  "scMAE" = "darkred"
+)
+
+# ============================================================
+# HELPER FUNCTIONS
+# ============================================================
+
+# Parse setting from directory name
+parse_setting_from_dir <- function(dirname) {
+  # Pattern: Data_<total_cells>_cell_<genes>_gene_up_<up>_down_<down>
+  m <- str_match(dirname, "^Data_(\\d+)_cell_(\\d+)_gene_up_(\\d+)_down_(\\d+)$")
+  if (any(is.na(m))) return(NULL)
+  
+  cell_total <- as.integer(m[,2])
+  subset_num <- as.integer(m[,3])
+  up_num     <- as.integer(m[,4])
+  down_num   <- as.integer(m[,5])
+  normal_num <- subset_num - up_num - down_num
+  
+  if (normal_num < 0) {
+    warning(paste0("Invalid setting (normal<0) in: ", dirname))
+    return(NULL)
+  }
+  
+  list(
+    setting_id = dirname,
+    cell_total = cell_total,
+    subset_num = subset_num,
+    up_num = up_num,
+    down_num = down_num,
+    normal_num = normal_num
+  )
+}
+
+# Discover settings in a dataset directory
+discover_settings <- function(dataset_base_dir) {
+  dirs <- list.dirs(dataset_base_dir, full.names = FALSE, recursive = FALSE)
+  dirs <- dirs[grepl("^Data_", dirs)]
+  settings <- lapply(dirs, parse_setting_from_dir)
+  settings <- Filter(Negate(is.null), settings)
+  if (length(settings) == 0) {
+    warning("No Data_* folders matched expected pattern under: ", dataset_base_dir)
+  }
+  settings
+}
+
+# Discover simulation files in a setting directory
+discover_sim_files <- function(setting_path, num_cells) {
+  # Look for files matching the pattern
+  sim_files <- list.files(setting_path,
+                          pattern = paste0("^count_matrix_\\d+_cell_num_", num_cells, ".*\\.csv$"),
+                          full.names = TRUE)
+  
+  if (length(sim_files) == 0) {
+    # Try without cell_num specification
+    sim_files <- list.files(setting_path,
+                            pattern = "^count_matrix_\\d+.*\\.csv$",
+                            full.names = TRUE)
+  }
+  
+  if (length(sim_files) == 0) {
+    warning("No count_matrix CSVs found in: ", setting_path)
+    return(list(sim_ids = integer(0), sim_files = character(0)))
+  }
+  
+  # Extract simulation IDs
+  sim_ids <- as.integer(str_match(basename(sim_files), "^count_matrix_(\\d+)")[,2])
+  ord <- order(sim_ids)
+  
+  list(sim_ids = sim_ids[ord], sim_files = sim_files[ord])
+}
+
+# Standardize DE results (from original code)
+standardize_de <- function(de, method = NULL) {
+  if (is.null(de) || nrow(de) == 0) return(NULL)
+  de2 <- as.data.frame(de)
+  de2$gene <- rownames(de2)
+  
+  # Preserve ALL original columns with method-specific prefix
+  original_cols <- colnames(de2)
+  method_specific_cols <- setdiff(original_cols, c("gene"))
+  
+  # Add method name if provided
+  if (!is.null(method)) {
+    de2$method_name <- method
+    
+    # Prefix method-specific columns (except standard ones we'll keep)
+    standard_cols <- c("gene", "p_val", "p_val_adj", "avg_log2FC", "myAUC", "pct.1", "pct.2", "method_name")
+    for (col in method_specific_cols) {
+      if (!col %in% standard_cols) {
+        new_name <- paste0("orig_", col)
+        if (new_name != col) {
+          colnames(de2)[colnames(de2) == col] <- new_name
+        }
+      }
+    }
+  }
+  
+  # Standard FC column
+  if (!"avg_log2FC" %in% colnames(de2)) {
+    if ("log2FoldChange" %in% colnames(de2)) {
+      de2$avg_log2FC <- de2$log2FoldChange
+    } else if ("logFC" %in% colnames(de2)) {
+      de2$avg_log2FC <- de2$logFC
+    } else if ("coef" %in% colnames(de2)) {
+      de2$avg_log2FC <- de2$coef
+    } else if ("avg_diff" %in% colnames(de2)) {
+      de2$avg_log2FC <- de2$avg_diff
+    } else {
+      de2$avg_log2FC <- 0
+    }
+  }
+  
+  # p-values
+  if (!"p_val" %in% colnames(de2)) {
+    if ("pvalue" %in% colnames(de2))         de2$p_val <- de2$pvalue
+    else if ("P.Value" %in% colnames(de2))   de2$p_val <- de2$P.Value
+    else                                     de2$p_val <- NA_real_
+  }
+  
+  # adjusted p-values
+  if (!"p_val_adj" %in% colnames(de2)) {
+    if ("padj" %in% colnames(de2))           de2$p_val_adj <- de2$padj
+    else if ("FDR" %in% colnames(de2))       de2$p_val_adj <- de2$FDR
+    else if ("fdr" %in% colnames(de2))       de2$p_val_adj <- de2$fdr
+    else if (!all(is.na(de2$p_val))) {
+      valid_p <- !is.na(de2$p_val) & de2$p_val > 0
+      if (any(valid_p)) {
+        de2$p_val_adj <- rep(NA_real_, nrow(de2))
+        de2$p_val_adj[valid_p] <- p.adjust(de2$p_val[valid_p], method = "BH")
+      } else {
+        de2$p_val_adj <- NA_real_
+      }
+    } else {
+      de2$p_val_adj <- NA_real_
+    }
+  }
+  
+  # ROC AUC
+  if (!"myAUC" %in% colnames(de2)) {
+    if ("AUC" %in% colnames(de2)) de2$myAUC <- de2$AUC
+    else                         de2$myAUC <- NA_real_
+  }
+  
+  de2
+}
+
+# Check if a setting has been fully processed
+check_setting_complete <- function(ds_name, setting_id) {
+  # Returns TRUE if all expected outputs exist
+  
+  if (!CHECK_EXISTING_RESULTS || FORCE_REPROCESS) {
+    return(FALSE)
+  }
+  
+  setting_out <- file.path(out_root, ds_name, setting_id)
+  metrics_out <- file.path(setting_out, "metrics")
+  plots_out <- file.path(setting_out, "plots")
+  
+  # Check if directories exist
+  if (!dir.exists(metrics_out) || !dir.exists(plots_out)) {
+    return(FALSE)
+  }
+  
+  # Check for metric CSV files (all methods)
+  all_metrics_exist <- TRUE
+  for (metric in metric_names) {
+    metric_file <- file.path(metrics_out, paste0(metric, "_", setting_id, ".csv"))
+    if (!file.exists(metric_file)) {
+      all_metrics_exist <- FALSE
+      break
+    }
+  }
+  
+  if (!all_metrics_exist) {
+    return(FALSE)
+  }
+  
+  # Check for plots
+  combined_plot <- file.path(plots_out, paste0("all_metrics_", setting_id, ".pdf"))
+  if (!file.exists(combined_plot)) {
+    return(FALSE)
+  }
+  
+  # All checks passed
+  return(TRUE)
+}
+
+# Load existing results for a setting
+load_existing_setting_results <- function(ds_name, setting_id) {
+  # Load results from existing metric CSV files
+  
+  metrics_out <- file.path(out_root, ds_name, setting_id, "metrics")
+  
+  if (!dir.exists(metrics_out)) {
+    return(NULL)
+  }
+  
+  # Determine number of simulations and methods from first metric file
+  sample_file <- file.path(metrics_out, paste0(metric_names[1], "_", setting_id, ".csv"))
+  if (!file.exists(sample_file)) {
+    return(NULL)
+  }
+  
+  sample_data <- read.csv(sample_file, check.names = FALSE)
+  n_sims <- nrow(sample_data)
+  method_list <- colnames(sample_data)
+  
+  # Load all results
+  results <- list()
+  for (method in method_list) {
+    results[[method]] <- matrix(NA, nrow = length(metric_names), ncol = n_sims)
+    rownames(results[[method]]) <- metric_names
+    
+    for (metric in metric_names) {
+      metric_file <- file.path(metrics_out, paste0(metric, "_", setting_id, ".csv"))
+      if (file.exists(metric_file)) {
+        metric_data <- read.csv(metric_file, check.names = FALSE)
+        if (method %in% colnames(metric_data)) {
+          results[[method]][metric, ] <- as.numeric(metric_data[[method]])
+        }
+      }
+    }
+  }
+  
+  return(list(
+    results = results,
+    setting_id = setting_id
+  ))
+}
+
+# Rebuild metrics for a setting from saved DE + ground truth (no DE rerun)
+rebuild_metrics_from_saved <- function(ds_name, setting_id, methods = methods_to_test) {
+  if (!(ds_name %in% names(DATASETS))) {
+    stop("Unknown dataset name: ", ds_name)
+  }
+  ds_cfg    <- DATASETS[[ds_name]]
+  base_dir  <- ds_cfg$base_dir
+  num_cells <- ds_cfg$num_cells_per_condition
+
+  # Parse setting to recover subset_num, up_num, down_num (same as original run)
+  setting_info <- parse_setting_from_dir(setting_id)
+  if (is.null(setting_info)) {
+    stop("Could not parse setting_id: ", setting_id)
+  }
+  subset_num <- setting_info$subset_num
+  up_num     <- setting_info$up_num
+  down_num   <- setting_info$down_num
+  sig_num    <- up_num + down_num
+  
+  setting_path <- file.path(base_dir, setting_id)
+  setting_out  <- file.path(out_root, ds_name, setting_id)
+  metrics_out  <- file.path(setting_out, "metrics")
+  de_out       <- file.path(setting_out, "de_results_for_comparison")
+  
+  if (!dir.exists(de_out)) {
+    stop("de_results_for_comparison directory not found for setting: ", setting_out)
+  }
+  
+  dir.create(metrics_out, showWarnings = FALSE, recursive = TRUE)
+  
+  # Discover simulations (uses same helper as main pipeline)
+  sim_info <- discover_sim_files(setting_path, num_cells)
+  if (length(sim_info$sim_ids) == 0) {
+    stop("No simulations found for setting: ", setting_id)
+  }
+  sim_ids    <- sim_info$sim_ids
+  sim_files  <- sim_info$sim_files
+  total_sims <- length(sim_ids)
+  
+  cat("\n=== Rebuilding metrics from saved DE for", ds_name, "/", setting_id, "===\n")
+  cat("Found", total_sims, "simulations\n")
+  
+  # Initialize result matrices per method
+  results <- list()
+  for (m in methods) {
+    mat <- matrix(NA, nrow = length(metric_names), ncol = total_sims)
+    rownames(mat) <- metric_names
+    results[[m]] <- mat
+  }
+  
+  # Loop over simulations
+  for (i in seq_along(sim_ids)) {
+    sim_id   <- sim_ids[i]
+    sim_file <- sim_files[i]
+    
+    cat("  Simulation", sim_id, "(", i, "/", total_sims, ")...\n")
+    
+    # Ground truth (Dongmei's original positional definition)
+    truev <- rep(0L, subset_num)
+    truev[1:sig_num] <- 1L
+    
+    # Sparsity from original count matrix
+    if (file.exists(sim_file)) {
+      count_matrix <- as.matrix(read.csv(sim_file, header = TRUE, check.names = FALSE))
+      sparsity <- sum(count_matrix == 0) / length(count_matrix)
+    } else {
+      sparsity <- NA_real_
+      warning("Count matrix file missing for sim ", sim_id, ": ", sim_file)
+    }
+    
+    # Recompute metrics for each method
+    for (method in methods) {
+      de_file <- file.path(de_out, paste0("sim", sim_id, "_", method, "_raw.csv"))
+      if (!file.exists(de_file)) {
+        cat("    ", method, ": raw DE file not found, skipping.\n")
+        next
+      }
+      
+      de_std <- read.csv(de_file, stringsAsFactors = FALSE)
+      # Need p_val_adj and the original positional index to mimic run_one_setting
+      if (!("p_val_adj" %in% colnames(de_std))) {
+        cat("    ", method, ": missing p_val_adj in DE file, skipping.\n")
+        next
+      }
+      idx_col <- NULL
+      if ("gene_index" %in% colnames(de_std)) {
+        idx_col <- "gene_index"
+      } else if ("orig_gene_index" %in% colnames(de_std)) {
+        idx_col <- "orig_gene_index"
+      }
+      if (is.null(idx_col)) {
+        cat("    ", method, ": missing gene_index/orig_gene_index in DE file, cannot reconstruct positional logic; skipping.\n")
+        next
+      }
+      
+      gene_idx <- de_std[[idx_col]]
+      valid    <- !is.na(gene_idx) & gene_idx >= 1 & gene_idx <= subset_num
+      
+      # Reconstruct pred_v exactly as in run_one_setting:
+      # pred_v[reject_idx] <- 1 where reject_idx are positions with p_val_adj <= 0.05
+      pred_v <- rep(0L, subset_num)
+      rejected_pos <- gene_idx[valid & de_std$p_val_adj <= 0.05]
+      if (length(rejected_pos) > 0) {
+        pred_v[rejected_pos] <- 1L
+      }
+      
+      conf_mat <- table(pred_v, truev)
+      
+      res <- results[[method]]
+      res["Sparsity",       i] <- sparsity
+      # TotalRejection matches original: count of DE rows with p_val_adj <= 0.05
+      res["TotalRejection", i] <- sum(de_std$p_val_adj <= 0.05, na.rm = TRUE)
+      
+      if (nrow(conf_mat) == 2 && ncol(conf_mat) == 2) {
+        TN <- conf_mat[1, 1]
+        FP <- conf_mat[2, 1]
+        FN <- conf_mat[1, 2]
+        TP <- conf_mat[2, 2]
+        
+        res["FDR",         i] <- if ((FP + TP) > 0) FP / (FP + TP) else 0
+        res["Sensitivity", i] <- if (sig_num > 0) TP / sig_num else 0
+        res["Specificity", i] <- if ((TN + FP) > 0) TN / (TN + FP) else 0
+        res["Accuracy",    i] <- (TN + TP) / subset_num
+      } else {
+        # Degenerate confusion matrix: Dongmei's defaults
+        res["FDR",         i] <- 0
+        res["Sensitivity", i] <- 0
+        res["Specificity", i] <- 1
+        res["Accuracy",    i] <- if (length(conf_mat) > 0) conf_mat[1, 1] / subset_num else NA_real_
+      }
+      
+      # ROC AUC
+      roc_obj <- pROC::roc(truev, pred_v, quiet = TRUE)
+      res["AUC", i] <- as.numeric(roc_obj$auc)
+      
+      # AUPRC (Dongmei's PRROC call)
+      pr <- PRROC::pr.curve(scores.class0 = pred_v[truev == 1],
+                            scores.class1 = pred_v[truev == 0],
+                            curve = FALSE)
+      res["AUPRC", i] <- as.numeric(pr$auc.integral)
+      
+      results[[method]] <- res
+    }
+  }
+  
+  # Save rebuilt metrics and regenerate plots
+  save_setting_metrics(results, metrics_out, setting_id)
+  plots_out <- file.path(setting_out, "plots")
+  dir.create(plots_out, showWarnings = FALSE, recursive = TRUE)
+  generate_setting_plots(results, plots_out, setting_id)
+  
+  cat("Rebuilt metrics and plots from saved DE for", ds_name, "/", setting_id, "\n")
+  invisible(results)
+}
+
+# Safe write sparse matrix
+safe_writeMM <- function(x, file) {
+  if (!inherits(x, "sparseMatrix")) x <- as(x, "dgCMatrix")
+  Matrix::writeMM(x, file = file)
+  TRUE
+}
+
+# Export for scVI/scMAE
+export_for_scvi <- function(seurat_obj, export_dir, sim_id, truev, sig_num, subset_num, up_num, down_num) {
+  
+  sim_export_dir <- file.path(export_dir, paste0("sim", sim_id))
+  dir.create(sim_export_dir, showWarnings = FALSE, recursive = TRUE)
+  
+  # Export count matrices
+  counts <- GetAssayData(seurat_obj, slot = "counts")
+  data_norm <- GetAssayData(seurat_obj, slot = "data")
+  
+  safe_writeMM(counts, file.path(sim_export_dir, "raw_counts.mtx"))
+  safe_writeMM(data_norm, file.path(sim_export_dir, "normalized_data.mtx"))
+  
+  # Export gene names
+  write.csv(data.frame(gene = rownames(counts)),
+            file.path(sim_export_dir, "gene_names.csv"),
+            row.names = FALSE, quote = FALSE)
+  
+  # Export cell names
+  write.csv(data.frame(cell = colnames(counts)),
+            file.path(sim_export_dir, "cell_names.csv"),
+            row.names = FALSE, quote = FALSE)
+  
+  # Export metadata
+  meta <- data.frame(
+    cell = colnames(seurat_obj),
+    group = as.character(Idents(seurat_obj)),
+    stringsAsFactors = FALSE
+  )
+  write.csv(meta, file.path(sim_export_dir, "simple_metadata.csv"), row.names = FALSE)
+  
+  # Export ground truth
+  gt_names <- names(truev)
+  gt_3class <- rep(0, subset_num)
+  gt_3class[1:down_num] <- -1
+  gt_3class[(down_num + 1):(down_num + up_num)] <- 1
+  
+  gt_export <- data.frame(
+    gene = gt_names,
+    gt_label_3class = gt_3class,
+    gt_label_binary = truev,
+    gene_type = ifelse(gt_3class == -1, "downregulated",
+                      ifelse(gt_3class == 1, "upregulated", "no_change")),
+    stringsAsFactors = FALSE
+  )
+  write.csv(gt_export, file.path(sim_export_dir, "ground_truth_labels.csv"), row.names = FALSE)
+}
+
+# Load scVI or scMAE results
+load_external_results <- function(metrics_csv_dir, setting_id, method_name = "scMAE") {
+  # Load results from CSV files (same format as Seurat methods)
+  # Expected files: <Metric>_<setting_id>.csv with a column for the method
+  
+  result_matrix <- matrix(NA, nrow = length(metric_names), ncol = 0)
+  rownames(result_matrix) <- metric_names
+  
+  for (metric in metric_names) {
+    filename <- file.path(metrics_csv_dir, paste0(metric, "_", setting_id, ".csv"))
+    
+    if (file.exists(filename)) {
+      metric_data <- read.csv(filename, check.names = FALSE)
+      
+      if (method_name %in% colnames(metric_data)) {
+        if (ncol(result_matrix) == 0) {
+          # Initialize with correct number of simulations
+          result_matrix <- matrix(NA, nrow = length(metric_names), 
+                                 ncol = nrow(metric_data))
+          rownames(result_matrix) <- metric_names
+        }
+        result_matrix[metric, ] <- as.numeric(metric_data[[method_name]])
+      }
+    }
+  }
+  
+  if (ncol(result_matrix) > 0) {
+    return(result_matrix)
+  } else {
+    return(NULL)
+  }
+}
+
+# Check if external results exist
+check_external_results <- function(metrics_csv_dir, setting_id, method_name) {
+  # Check if at least one metric file exists with this method
+  for (metric in metric_names) {
+    filename <- file.path(metrics_csv_dir, paste0(metric, "_", setting_id, ".csv"))
+    if (file.exists(filename)) {
+      metric_data <- read.csv(filename, check.names = FALSE)
+      if (method_name %in% colnames(metric_data)) {
+        return(TRUE)
+      }
+    }
+  }
+  return(FALSE)
+}
+
+# Order methods for plotting (scMAE always last)
+order_methods_for_plot <- function(method_names) {
+  # Canonical order for base methods
+  canonical_order <- c("wilcox", "negbinom", "poisson", "LR", "MAST", "DESeq2", "scVI")
+  
+  method_names <- as.character(unique(method_names))
+  
+  # Separate scMAE from others
+  others <- method_names[method_names != "scMAE"]
+  
+  # Order others according to canonical order
+  in_canonical <- intersect(canonical_order, others)
+  not_in_canonical <- setdiff(others, canonical_order)
+  ordered_others <- c(in_canonical, not_in_canonical)
+  
+  # Add scMAE last if present
+  if ("scMAE" %in% method_names) {
+    return(c(ordered_others, "scMAE"))
+  } else {
+    return(ordered_others)
+  }
+}
+
+# Save metrics for a setting (with potential external methods)
+save_setting_metrics <- function(results, metrics_out, setting_id, external_methods = NULL) {
+  
+  all_methods <- names(results)
+  
+  for (metric in metric_names) {
+    # Combine all methods for this metric
+    metric_matrix <- do.call(cbind, lapply(all_methods, function(m) {
+      if (m %in% names(results)) {
+        results[[m]][metric, ]
+      } else {
+        rep(NA, ncol(results[[1]]))
+      }
+    }))
+    colnames(metric_matrix) <- all_methods
+    
+    # Save CSV
+    filename <- file.path(metrics_out, paste0(metric, "_", setting_id, ".csv"))
+    write.csv(metric_matrix, filename, row.names = FALSE)
+  }
+}
+
+# Generate plots for a setting (with proper ordering)
+generate_setting_plots <- function(results, plots_out, setting_id) {
+  
+  all_methods <- names(results)
+  ordered_methods <- order_methods_for_plot(all_methods)
+  
+  # Individual plots for each metric
+  for (metric in metric_names) {
+    
+    # Combine all methods for this metric
+    metric_matrix <- do.call(cbind, lapply(ordered_methods, function(m) {
+      if (m %in% names(results)) {
+        results[[m]][metric, ]
+      } else {
+        rep(NA, ncol(results[[1]]))
+      }
+    }))
+    colnames(metric_matrix) <- ordered_methods
+    
+    # Melt for plotting
+    metric_melt <- melt(metric_matrix)
+    colnames(metric_melt) <- c("Simulation", "Method", "Value")
+    
+    # Remove NAs
+    metric_melt <- metric_melt[!is.na(metric_melt$Value), ]
+    
+    if (nrow(metric_melt) == 0) next
+    
+    # Ensure method order is preserved
+    metric_melt$Method <- factor(as.character(metric_melt$Method), 
+                                 levels = ordered_methods)
+    
+    # Create plot (single metric; will pair for two-column layout below)
+    available_methods <- levels(metric_melt$Method)
+    colors_to_use <- method_colors[available_methods]
+    
+    # Store plot data for pairing in two-column PDFs
+    assign(paste0("melt_", metric), metric_melt, envir = environment())
+    assign(paste0("colors_", metric), colors_to_use, envir = environment())
+  }
+  
+  # Individual metric PDFs: two per file, double column (left, right)
+  n_metrics <- length(metric_names)
+  for (idx in seq(1, n_metrics, by = 2)) {
+    m1 <- metric_names[idx]
+    m2 <- if (idx + 1 <= n_metrics) metric_names[idx + 1] else NULL
+    pdf_file <- if (is.null(m2)) {
+      file.path(plots_out, paste0(m1, "_", setting_id, ".pdf"))
+    } else {
+      file.path(plots_out, paste0(m1, "_", m2, "_", setting_id, ".pdf"))
+    }
+    pdf(pdf_file, width = 12, height = 6)
+    par(mfrow = c(1, 2))
+    for (m in c(m1, m2)) {
+      if (is.null(m)) break
+      metric_melt <- get(paste0("melt_", m), envir = environment())
+      if (nrow(metric_melt) == 0) { plot.new(); next }
+      colors_to_use <- get(paste0("colors_", m), envir = environment())
+      boxplot(Value ~ Method, data = metric_melt,
+              main = paste(m, "-", setting_id),
+              xlab = "", ylab = m,
+              col = colors_to_use,
+              border = "darkblue", xaxt = "n")
+      axis(1, at = 1:length(colors_to_use), labels = names(colors_to_use),
+           las = 2, font = 3)
+    }
+    dev.off()
+  }
+  
+  # Combined plot with all metrics: double column (one left, one right per row)
+  n_rows <- ceiling(length(metric_names) / 2)
+  pdf_file <- file.path(plots_out, paste0("all_metrics_", setting_id, ".pdf"))
+  pdf(pdf_file, width = 12, height = 4 * n_rows)
+  par(mfrow = c(n_rows, 2))
+  
+  for (metric in metric_names) {
+    
+    # Combine all methods for this metric
+    metric_matrix <- do.call(cbind, lapply(ordered_methods, function(m) {
+      if (m %in% names(results)) {
+        results[[m]][metric, ]
+      } else {
+        rep(NA, ncol(results[[1]]))
+      }
+    }))
+    colnames(metric_matrix) <- ordered_methods
+    
+    # Melt for plotting
+    metric_melt <- melt(metric_matrix)
+    colnames(metric_melt) <- c("Simulation", "Method", "Value")
+    
+    # Remove NAs
+    metric_melt <- metric_melt[!is.na(metric_melt$Value), ]
+    
+    if (nrow(metric_melt) == 0) {
+      plot.new()
+      text(0.5, 0.5, paste("No data for", metric), cex = 0.8)
+      next
+    }
+    
+    # Ensure method order is preserved
+    metric_melt$Method <- factor(as.character(metric_melt$Method), 
+                                 levels = ordered_methods)
+    
+    available_methods <- levels(metric_melt$Method)
+    colors_to_use <- method_colors[available_methods]
+    
+    boxplot(Value ~ Method, data = metric_melt,
+            main = metric,
+            xlab = "", ylab = metric, 
+            col = colors_to_use,
+            border = "darkblue", xaxt = "n",
+            cex.main = 0.9)
+    
+    # Add italic x-labels
+    axis(1, at = 1:length(available_methods),
+         labels = available_methods,
+         las = 2, font = 3, cex.axis = 0.7)
+  }
+  
+  dev.off()
+}
+
+# ============================================================
+# MAIN PROCESSING FUNCTION - ONE SETTING
+# ============================================================
+
+run_one_setting <- function(ds_name, ds_cfg, setting) {
+  
+  base_dir <- ds_cfg$base_dir
+  num_cells <- ds_cfg$num_cells_per_condition
+  
+  setting_id <- setting$setting_id
+  subset_num <- setting$subset_num
+  up_num <- setting$up_num
+  down_num <- setting$down_num
+  normal_num <- setting$normal_num
+  sig_num <- up_num + down_num
+  
+  setting_path <- file.path(base_dir, setting_id)
+  
+  # ------------------------------------------------------------------
+  # PLOT-ONLY MODE: load metrics from CSV and (re)generate plots only.
+  # ------------------------------------------------------------------
+  if (PLOT_ONLY_MODE) {
+    cat("\n=== PLOT-ONLY MODE for setting:", setting_id, "===\n")
+    cat("Dataset:", ds_name, "\n")
+    
+    existing_result <- load_existing_setting_results(ds_name, setting_id)
+    if (is.null(existing_result)) {
+      cat("  No existing metric CSVs found for", setting_id, "-> skipping.\n")
+      return(NULL)
+    }
+    
+    setting_out <- file.path(out_root, ds_name, setting_id)
+    plots_out <- file.path(setting_out, "plots")
+    dir.create(plots_out, showWarnings = FALSE, recursive = TRUE)
+    
+    # load_existing_setting_results returns a wrapper list with $results and $setting_id
+    generate_setting_plots(existing_result$results, plots_out, setting_id)
+    cat("  Plots regenerated from saved CSVs for", setting_id, "\n")
+    
+    return(list(
+      results = existing_result$results,
+      setting_id = existing_result$setting_id
+    ))
+  }
+  
+  # Check if already processed
+  if (check_setting_complete(ds_name, setting_id)) {
+    cat("\n=== Setting Already Processed (SKIPPING):", setting_id, "===\n")
+    cat("Dataset:", ds_name, "\n")
+    cat("Loading existing results...\n")
+    
+    existing_result <- load_existing_setting_results(ds_name, setting_id)
+    
+    if (!is.null(existing_result)) {
+      cat("Successfully loaded existing results for", setting_id, "\n")
+      return(existing_result)
+    } else {
+      cat("Warning: Could not load existing results, will reprocess\n")
+    }
+  }
+  
+  cat("\n=== Processing Setting:", setting_id, "===\n")
+  cat("Dataset:", ds_name, "\n")
+  cat("Genes:", subset_num, "(", up_num, "up,", down_num, "down,", 
+      normal_num, "normal )\n")
+  cat("Cells per condition:", num_cells, "\n")
+  
+  # Create output directories
+  setting_out <- file.path(out_root, ds_name, setting_id)
+  metrics_out <- file.path(setting_out, "metrics")
+  plots_out <- file.path(setting_out, "plots")
+  export_out <- file.path(setting_out, "export_for_scvi_condAB")
+  de_out <- file.path(setting_out, "de_results_for_comparison")
+  
+  dir.create(metrics_out, showWarnings = FALSE, recursive = TRUE)
+  dir.create(plots_out, showWarnings = FALSE, recursive = TRUE)
+  if (EXPORT_SCVI) dir.create(export_out, showWarnings = FALSE, recursive = TRUE)
+  if (SAVE_DE_RESULTS) dir.create(de_out, showWarnings = FALSE, recursive = TRUE)
+  
+  # Discover simulation files
+  sim_info <- discover_sim_files(setting_path, num_cells)
+  
+  if (length(sim_info$sim_ids) == 0) {
+    warning("No simulation files found for setting: ", setting_id)
+    return(NULL)
+  }
+  
+  total_sims <- length(sim_info$sim_ids)
+  cat("Found", total_sims, "simulations\n\n")
+  
+  # Initialize result matrices
+  results <- list()
+  for (method in methods_to_test) {
+    results[[method]] <- matrix(NA, nrow = length(metric_names), 
+                                ncol = total_sims)
+    rownames(results[[method]]) <- metric_names
+  }
+  
+  # Process each simulation
+  for (i in seq_along(sim_info$sim_ids)) {
+    sim_id <- sim_info$sim_ids[i]
+    sim_file <- sim_info$sim_files[i]
+    
+    cat("Processing simulation", sim_id, "(", i, "/", total_sims, ")...\n")
+    
+    # Load count matrix
+    count_matrix <- read.csv(sim_file, header = TRUE, check.names = FALSE)
+    count_matrix <- as.matrix(count_matrix)
+    
+    # Verify dimensions
+    if (nrow(count_matrix) != subset_num) {
+      warning("Gene count mismatch: expected ", subset_num, 
+              " but got ", nrow(count_matrix))
+    }
+    
+    # Create Seurat object
+    seurat_obj <- CreateSeuratObject(counts = count_matrix)
+    seurat_obj <- NormalizeData(seurat_obj, verbose = FALSE)
+    seurat_obj <- FindVariableFeatures(seurat_obj, verbose = FALSE)
+    seurat_obj <- ScaleData(seurat_obj, verbose = FALSE)
+    
+    # Assign groups (Dongmei's approach: first num_cells are group 1, rest are group 0)
+    group <- as.factor(c(rep(1, num_cells), rep(0, num_cells)))
+    Idents(seurat_obj) <- group
+    
+    # Create ground truth (Dongmei's method: first sig_num genes are DE)
+    truev <- c(rep(0, subset_num))
+    truev[1:sig_num] <- 1
+    gt_names <- rownames(seurat_obj)
+    names(truev) <- gt_names
+    
+    # Create 3-class ground truth for export
+    gt_3class <- rep(0, subset_num)
+    gt_3class[1:down_num] <- -1
+    gt_3class[(down_num + 1):(down_num + up_num)] <- 1
+    
+    # Save ground truth (for DE comparison)
+    if (SAVE_DE_RESULTS) {
+      gt_df <- data.frame(
+        gene = gt_names,
+        gt_3class = as.integer(gt_3class),
+        gt_binary = as.integer(truev),
+        stringsAsFactors = FALSE
+      )
+      write.csv(gt_df, 
+                file.path(de_out, paste0("sim", sim_id, "_ground_truth.csv")),
+                row.names = FALSE)
+    }
+    
+    # Export for scVI/scMAE if requested
+    if (EXPORT_SCVI) {
+      export_for_scvi(seurat_obj, export_out, sim_id, truev, sig_num, 
+                     subset_num, up_num, down_num)
+    }
+    
+    # Calculate sparsity once
+    sparsity <- sum(count_matrix == 0) / (subset_num * num_cells * 2)
+    
+    # Run DE analysis for each method
+    for (method in methods_to_test) {
+      
+      tryCatch({
+        
+        # Run FindMarkers (Dongmei's exact approach - default parameters)
+        de_result <- FindMarkers(seurat_obj, 
+                                 ident.1 = "1", 
+                                 ident.2 = "0", 
+                                 test.use = method,
+                                 verbose = FALSE)
+        
+        # Save positional index of each DE row relative to the subset gene order
+        # This lets us later reconstruct pred_v exactly from saved CSVs.
+        de_result$gene_index <- match(rownames(de_result), rownames(seurat_obj))
+        
+        # Save raw DE results (standardized)
+        if (SAVE_DE_RESULTS) {
+          de_std <- standardize_de(de_result, method = method)
+          if (!is.null(de_std)) {
+            write.csv(de_std, 
+                     file.path(de_out, paste0("sim", sim_id, "_", method, "_raw.csv")),
+                     row.names = FALSE)
+          }
+        }
+        
+        # Get rejected genes
+        reject_idx <- which(de_result$p_val_adj <= 0.05)
+        
+        # Create prediction vector (Dongmei's indexing)
+        pred_v <- rep(0, subset_num)
+        pred_v[reject_idx] <- 1
+        
+        # Create confusion matrix
+        conf_mat <- table(pred_v, truev)
+        
+        # Calculate metrics (Dongmei's logic)
+        if (nrow(conf_mat) == 2 && ncol(conf_mat) == 2) {
+          # Both positive and negative predictions
+          
+          TN <- conf_mat[1, 1]
+          FP <- conf_mat[2, 1]
+          FN <- conf_mat[1, 2]
+          TP <- conf_mat[2, 2]
+          
+          results[[method]]["Sparsity", i] <- sparsity
+          results[[method]]["TotalRejection", i] <- sum(de_result$p_val_adj <= 0.05, na.rm = TRUE)
+          results[[method]]["FDR", i] <- FP / (FP + TP)
+          results[[method]]["Sensitivity", i] <- TP / sig_num
+          results[[method]]["Specificity", i] <- TN / (TN + FP)
+          results[[method]]["Accuracy", i] <- (TN + TP) / subset_num
+          
+          # ROC AUC
+          roc_obj <- roc(truev, pred_v, quiet = TRUE)
+          results[[method]]["AUC", i] <- as.numeric(roc_obj$auc)
+          
+          # AUPRC
+          pr <- pr.curve(scores.class0 = pred_v[truev == 1], 
+                        scores.class1 = pred_v[truev == 0], 
+                        curve = FALSE)
+          results[[method]]["AUPRC", i] <- as.numeric(pr$auc.integral)
+          
+        } else {
+          # Only one class predicted (all negative)
+          
+          results[[method]]["Sparsity", i] <- sparsity
+          results[[method]]["TotalRejection", i] <- sum(de_result$p_val_adj <= 0.05, na.rm = TRUE)
+          results[[method]]["FDR", i] <- 0
+          results[[method]]["Sensitivity", i] <- 0
+          results[[method]]["Specificity", i] <- 1
+          results[[method]]["Accuracy", i] <- conf_mat[1, 1] / subset_num
+          
+          # ROC AUC
+          roc_obj <- roc(truev, pred_v, quiet = TRUE)
+          results[[method]]["AUC", i] <- as.numeric(roc_obj$auc)
+          
+          # AUPRC
+          pr <- pr.curve(scores.class0 = pred_v[truev == 1], 
+                        scores.class1 = pred_v[truev == 0], 
+                        curve = FALSE)
+          results[[method]]["AUPRC", i] <- as.numeric(pr$auc.integral)
+        }
+        
+      }, error = function(e) {
+        warning("Error in method ", method, " for sim ", sim_id, ": ", e$message)
+      })
+    }
+  }
+  
+  # Check for external results (scVI, scMAE)
+  cat("\nChecking for external results (scVI, scMAE)...\n")
+  
+  external_methods <- c("scVI", "scMAE")
+  for (ext_method in external_methods) {
+    if (check_external_results(metrics_out, setting_id, ext_method)) {
+      cat("  Found", ext_method, "results, loading...\n")
+      ext_result <- load_external_results(metrics_out, setting_id, ext_method)
+      if (!is.null(ext_result)) {
+        results[[ext_method]] <- ext_result
+        cat("  Successfully loaded", ext_method, "results\n")
+      }
+    } else {
+      cat("  No", ext_method, "results found (will be added later)\n")
+    }
+  }
+  
+  # Save metrics
+  cat("\nSaving metrics...\n")
+  save_setting_metrics(results, metrics_out, setting_id)
+  
+  # Generate plots
+  cat("Generating plots...\n")
+  generate_setting_plots(results, plots_out, setting_id)
+  
+  cat("Completed setting:", setting_id, "\n")
+  
+  return(list(
+    results = results,
+    setting_id = setting_id
+  ))
+}
+
+# ============================================================
+# MAIN PROCESSING FUNCTION - ONE DATASET
+# ============================================================
+
+run_one_dataset <- function(ds_name, ds_cfg) {
+  
+  cat("\n")
+  cat("============================================================\n")
+  cat("PROCESSING DATASET:", ds_name, "\n")
+  cat("============================================================\n")
+  
+  # Check if dataset directory exists
+  if (!dir.exists(ds_cfg$base_dir)) {
+    warning("Dataset directory does not exist: ", ds_cfg$base_dir)
+    return(NULL)
+  }
+  
+  # Discover settings
+  settings <- discover_settings(ds_cfg$base_dir)
+  
+  if (length(settings) == 0) {
+    warning("No settings found for dataset: ", ds_name)
+    return(NULL)
+  }
+  
+  cat("Found", length(settings), "settings\n")
+  
+  # Check which settings are already processed
+  if (!PLOT_ONLY_MODE && CHECK_EXISTING_RESULTS && !FORCE_REPROCESS) {
+    processed_settings <- c()
+    unprocessed_settings <- c()
+    
+    for (setting in settings) {
+      if (check_setting_complete(ds_name, setting$setting_id)) {
+        processed_settings <- c(processed_settings, setting$setting_id)
+      } else {
+        unprocessed_settings <- c(unprocessed_settings, setting$setting_id)
+      }
+    }
+    
+    cat("\n=== Processing Status ===\n")
+    cat("Already processed:", length(processed_settings), "\n")
+    if (length(processed_settings) > 0) {
+      cat("  ", paste(processed_settings, collapse = "\n   "), "\n")
+    }
+    cat("To process:", length(unprocessed_settings), "\n")
+    if (length(unprocessed_settings) > 0) {
+      cat("  ", paste(unprocessed_settings, collapse = "\n   "), "\n")
+    }
+    cat("\n")
+  }
+  
+  # Process each setting
+  dataset_results <- list()
+  
+  for (setting in settings) {
+    result <- run_one_setting(ds_name, ds_cfg, setting)
+    
+    if (!is.null(result)) {
+      dataset_results[[setting$setting_id]] <- result$results
+    }
+  }
+  
+  # Create cross-setting comparison plots (optional)
+  if (length(dataset_results) > 0) {
+    cat("\nCreating cross-setting plots for", ds_name, "...\n")
+    
+    dataset_out <- file.path(out_root, ds_name)
+    plots_out <- file.path(dataset_out, "cross_setting_plots")
+    dir.create(plots_out, showWarnings = FALSE, recursive = TRUE)
+    
+    # You can add cross-setting plotting code here if needed
+  }
+  
+  cat("\nCompleted dataset:", ds_name, "\n")
+  
+  return(list(
+    results = dataset_results
+  ))
+}
+
+# ============================================================
+# FUNCTION TO ADD EXTERNAL RESULTS
+# ============================================================
+
+add_external_results_to_setting <- function(ds_name, setting_id, 
+                                            external_metrics_dir, 
+                                            method_name = "scMAE") {
+  # Add scVI or scMAE results to an existing setting
+  # external_metrics_dir: directory containing the metric CSV files
+  # method_name: "scVI" or "scMAE"
+  
+  cat("\n=== Adding", method_name, "results to", ds_name, "/", setting_id, "===\n")
+  
+  setting_out <- file.path(out_root, ds_name, setting_id)
+  metrics_out <- file.path(setting_out, "metrics")
+  plots_out <- file.path(setting_out, "plots")
+  
+  if (!dir.exists(metrics_out)) {
+    stop("Setting metrics directory not found: ", metrics_out)
+  }
+  
+  # Load existing metrics
+  existing_results <- list()
+  sample_file <- file.path(metrics_out, paste0("Accuracy_", setting_id, ".csv"))
+  
+  if (!file.exists(sample_file)) {
+    stop("Cannot find existing metrics for setting: ", setting_id)
+  }
+  
+  sample_data <- read.csv(sample_file, check.names = FALSE)
+  existing_methods <- colnames(sample_data)
+  n_sims <- nrow(sample_data)
+  
+  # Load all existing results
+  for (method in existing_methods) {
+    existing_results[[method]] <- matrix(NA, nrow = length(metric_names), ncol = n_sims)
+    rownames(existing_results[[method]]) <- metric_names
+    
+    for (metric in metric_names) {
+      filename <- file.path(metrics_out, paste0(metric, "_", setting_id, ".csv"))
+      if (file.exists(filename)) {
+        metric_data <- read.csv(filename, check.names = FALSE)
+        if (method %in% colnames(metric_data)) {
+          existing_results[[method]][metric, ] <- as.numeric(metric_data[[method]])
+        }
+      }
+    }
+  }
+  
+  # Load external results
+  external_result <- load_external_results(external_metrics_dir, setting_id, method_name)
+  
+  if (is.null(external_result)) {
+    stop("Could not load ", method_name, " results from: ", external_metrics_dir)
+  }
+  
+  # Add external results
+  existing_results[[method_name]] <- external_result
+  
+  # Re-save all metrics
+  cat("Re-saving metrics with", method_name, "...\n")
+  save_setting_metrics(existing_results, metrics_out, setting_id)
+  
+  # Regenerate plots
+  cat("Regenerating plots with", method_name, "...\n")
+  generate_setting_plots(existing_results, plots_out, setting_id)
+  
+  cat("Successfully added", method_name, "results!\n")
+  
+  return(existing_results)
+}
+
+# ============================================================
+# EXECUTE ALL DATASETS
+# ============================================================
+
+cat("\n")
+cat("============================================================\n")
+cat("MULTI-DATASET DE ANALYSIS (DONGMEI METHODOLOGY)\n")
+cat("============================================================\n")
+cat("Output directory:", out_root, "\n")
+cat("Datasets to process:", paste(names(DATASETS), collapse = ", "), "\n")
+cat("Methods:", paste(methods_to_test, collapse = ", "), "\n")
+if (EXPORT_SCVI) cat("Exporting data for scVI/scMAE: YES\n")
+if (SAVE_DE_RESULTS) cat("Saving DE results for comparison: YES\n")
+if (CHECK_EXISTING_RESULTS && !FORCE_REPROCESS) {
+  cat("Checkpoint mode: ENABLED (will skip completed settings)\n")
+} else if (FORCE_REPROCESS) {
+  cat("Force reprocess: ENABLED (will reprocess all settings)\n")
+}
+cat("\n")
+
+# Process all datasets
+ALL_RESULTS <- list()
+
+for (ds_name in names(DATASETS)) {
+  result <- run_one_dataset(ds_name, DATASETS[[ds_name]])
+  
+  if (!is.null(result)) {
+    ALL_RESULTS[[ds_name]] <- result
+  }
+}
+
+# ============================================================
+# FINAL SUMMARY
+# ============================================================
+
+cat("\n")
+cat("============================================================\n")
+cat("ANALYSIS COMPLETE!\n")
+cat("============================================================\n")
+cat("Results saved to:", out_root, "\n")
+cat("\n")
+cat("Output structure:\n")
+cat("  <dataset>/\n")
+cat("    <setting>/\n")
+cat("      metrics/                - CSV files for each metric\n")
+cat("      plots/                  - Individual and combined boxplots\n")
+cat("      export_for_scvi_scmae/  - Exported data for scVI/scMAE\n")
+cat("      de_results_for_comparison/ - Raw DE results per simulation\n")
+cat("    cross_setting_plots/     - Cross-setting comparisons\n")
+cat("\n")
+
+if (SAVE_DE_RESULTS) {
+  cat("=== DE RESULTS SAVED ===\n")
+  cat("For each simulation, the following files are saved:\n")
+  cat("  - sim<ID>_ground_truth.csv        - Ground truth labels\n")
+  cat("  - sim<ID>_<method>_raw.csv        - Raw DE results (standardized)\n")
+  cat("\n")
+}
+
+if (EXPORT_SCVI) {
+  cat("=== NEXT STEPS ===\n")
+  cat("1. Data has been exported to export_for_scvi_scmae/ directories\n")
+  cat("2. Run your scVI and scMAE analysis using these exported files\n")
+  cat("3. Save scVI/scMAE results as CSV files in the same format\n")
+  cat("4. Use add_external_results_to_setting() to integrate results\n")
+  cat("\nExample:\n")
+  cat("  # After running scMAE and saving results to metrics CSV files\n")
+  cat("  add_external_results_to_setting(\n")
+  cat("    ds_name = 'Bacher',\n")
+  cat("    setting_id = 'Data_4000_cell_2000_gene_up_100_down_100',\n")
+  cat("    external_metrics_dir = 'path/to/scMAE/metrics',\n")
+  cat("    method_name = 'scMAE'\n")
+  cat("  )\n")
+  cat("\n")
+}
+```
+

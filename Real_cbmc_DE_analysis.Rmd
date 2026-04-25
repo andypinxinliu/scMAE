@@ -1,0 +1,245 @@
+---
+title: "Real CBMC DE analysis (SeuratData)"
+output: html_document
+date: "`r format(Sys.Date(), '%Y-%m-%d')`"
+---
+
+Same procedure as Real_GSM_age_DE_analysis.Rmd and Real_scRNASeq_data_analysis.Rmd: load CBMC from SeuratData, preprocess, run DE (wilcox, negbinom, poisson, LR, MAST, DESeq2) between two clusters, export genes, Venn diagrams, export for scVI/scMAE.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+library(Seurat)
+library(SeuratData)
+library(Matrix)
+library(ggplot2)
+library(enrichR)
+library(VennDiagram)
+library(here)
+library(DESeq2)
+```
+
+## 1. Project path and load CBMC
+
+```{r}
+here::i_am("Real_cbmc_DE_analysis.Rmd")
+project_root <- here::here()
+
+# Install and load CBMC (cord blood mononuclear cells, CITE-seq)
+AvailableData()
+InstallData("cbmc")
+cbmc <- LoadData("cbmc")
+cbmc
+```
+
+## 2. Preprocessing (RNA assay)
+
+Use the RNA assay for DE; default cluster comparison is cluster 0 vs 1.
+
+```{r}
+DefaultAssay(cbmc) <- "RNA"
+cbmc <- NormalizeData(cbmc)
+cbmc <- FindVariableFeatures(cbmc, selection.method = "vst", nfeatures = 2000)
+cbmc <- ScaleData(cbmc)
+cbmc <- RunPCA(cbmc, features = VariableFeatures(object = cbmc))
+cbmc <- FindNeighbors(cbmc, dims = 1:20)
+cbmc <- FindClusters(cbmc, resolution = 0.5)
+cbmc <- RunUMAP(cbmc, dims = 1:20)
+
+DimPlot(cbmc, reduction = "umap", group.by = "seurat_clusters", label = TRUE, pt.size = 0.5)
+table(cbmc$seurat_clusters)
+```
+
+## 3. Export for scVI/scMAE
+
+Export in the same format as GSM/cbmc so `run_scvi_analysis_GSM.py` can run (use `--group1 0 --group2 1` for default clusters).
+
+```{r}
+# Default: compare cluster 0 vs 1; change cluster1/cluster2 if needed
+cluster1 <- "0"
+cluster2 <- "1"
+out_dir <- file.path(project_root, "real_world_results", paste0("cbmc_cluster", cluster1, "_vs_", cluster2))
+export_for_scvi_dir <- file.path(out_dir, "export_for_scvi")
+dir.create(export_for_scvi_dir, showWarnings = FALSE, recursive = TRUE)
+
+safe_writeMM <- function(x, file) {
+  if (!inherits(x, "Matrix")) x <- as(x, "Matrix")
+  Matrix::writeMM(x, file)
+}
+
+counts   <- GetAssayData(cbmc, slot = "counts", assay = "RNA")
+data_norm <- GetAssayData(cbmc, slot = "data", assay = "RNA")
+safe_writeMM(counts, file.path(export_for_scvi_dir, "raw_counts.mtx"))
+safe_writeMM(data_norm, file.path(export_for_scvi_dir, "normalized_data.mtx"))
+
+write.csv(data.frame(gene = rownames(counts)),
+          file.path(export_for_scvi_dir, "gene_names.csv"), row.names = FALSE, quote = FALSE)
+write.csv(data.frame(cell = colnames(counts)),
+          file.path(export_for_scvi_dir, "cell_names.csv"), row.names = FALSE, quote = FALSE)
+
+meta <- data.frame(
+  cell = colnames(cbmc),
+  group = as.character(cbmc$seurat_clusters),
+  stringsAsFactors = FALSE
+)
+write.csv(meta, file.path(export_for_scvi_dir, "simple_metadata.csv"), row.names = FALSE)
+cat("Exported for scVI/scMAE to:", export_for_scvi_dir, "\n")
+cat("Next: run  python run_scvi_analysis_GSM.py --export-dir", export_for_scvi_dir, "--output-dir", out_dir, "--group1", cluster1, "--group2", cluster2, "\n")
+```
+
+## 4. Differential expression: cluster 1 vs cluster 2
+
+Methods: wilcox, negbinom, poisson, LR, MAST, DESeq2 (cluster1 vs cluster2).
+
+```{r}
+Idents(cbmc) <- cbmc$seurat_clusters
+group1 <- cluster1
+group2 <- cluster2
+levels(Idents(cbmc))
+```
+
+```{r}
+de_cbmc_wilcox   <- FindMarkers(cbmc, ident.1 = group1, ident.2 = group2, test.use = "wilcox")
+reject_cbmc_wilcox   <- which(de_cbmc_wilcox$p_val_adj <= 0.05)
+de_cbmc_negbinom <- FindMarkers(cbmc, ident.1 = group1, ident.2 = group2, test.use = "negbinom")
+reject_cbmc_negbinom <- which(de_cbmc_negbinom$p_val_adj <= 0.05)
+de_cbmc_poisson  <- FindMarkers(cbmc, ident.1 = group1, ident.2 = group2, test.use = "poisson")
+reject_cbmc_poisson  <- which(de_cbmc_poisson$p_val_adj <= 0.05)
+de_cbmc_LR       <- FindMarkers(cbmc, ident.1 = group1, ident.2 = group2, test.use = "LR")
+reject_cbmc_LR       <- which(de_cbmc_LR$p_val_adj <= 0.05)
+de_cbmc_MAST     <- FindMarkers(cbmc, ident.1 = group1, ident.2 = group2, test.use = "MAST")
+reject_cbmc_MAST     <- which(de_cbmc_MAST$p_val_adj <= 0.05)
+```
+
+```{r}
+# DESeq2: subsample to avoid memory limit
+max_cells_per_group <- 500
+set.seed(12345)
+cells_g1 <- colnames(cbmc)[as.character(Idents(cbmc)) == group1]
+cells_g2 <- colnames(cbmc)[as.character(Idents(cbmc)) == group2]
+n1 <- min(length(cells_g1), max_cells_per_group)
+n2 <- min(length(cells_g2), max_cells_per_group)
+cells_g1 <- sample(cells_g1, n1)
+cells_g2 <- sample(cells_g2, n2)
+cells_sub <- c(cells_g1, cells_g2)
+cbmc_ds <- cbmc[, cells_sub]
+
+counts_mat <- as.matrix(GetAssayData(cbmc_ds, slot = "counts", assay = "RNA"))
+meta_df <- data.frame(cluster = as.character(cbmc_ds$seurat_clusters))
+rownames(meta_df) <- colnames(counts_mat)
+
+dds <- DESeqDataSetFromMatrix(countData = counts_mat, colData = meta_df, design = ~ cluster)
+dds <- estimateSizeFactors(dds, type = "poscounts")
+dds <- DESeq(dds, fitType = "local")
+res <- results(dds, contrast = c("cluster", group1, group2))
+
+de_cbmc_DESeq2 <- as.data.frame(res)
+de_cbmc_DESeq2$gene <- rownames(de_cbmc_DESeq2)
+de_cbmc_DESeq2$p_val <- de_cbmc_DESeq2$pvalue
+de_cbmc_DESeq2$p_val_adj <- de_cbmc_DESeq2$padj
+de_cbmc_DESeq2$avg_log2FC <- de_cbmc_DESeq2$log2FoldChange
+rownames(de_cbmc_DESeq2) <- de_cbmc_DESeq2$gene
+reject_cbmc_DESeq2 <- which(!is.na(de_cbmc_DESeq2$p_val_adj) & de_cbmc_DESeq2$p_val_adj <= 0.05)
+
+sapply(list(wilcox = reject_cbmc_wilcox, negbinom = reject_cbmc_negbinom, poisson = reject_cbmc_poisson,
+            LR = reject_cbmc_LR, MAST = reject_cbmc_MAST, DESeq2 = reject_cbmc_DESeq2), length)
+```
+
+## 5. Export significant DE genes
+
+```{r}
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+write.csv(de_cbmc_wilcox[reject_cbmc_wilcox, ],   file.path(out_dir, "DE_wilcox_sig.csv"))
+write.csv(de_cbmc_negbinom[reject_cbmc_negbinom, ], file.path(out_dir, "DE_negbinom_sig.csv"))
+write.csv(de_cbmc_poisson[reject_cbmc_poisson, ],  file.path(out_dir, "DE_poisson_sig.csv"))
+write.csv(de_cbmc_LR[reject_cbmc_LR, ],            file.path(out_dir, "DE_LR_sig.csv"))
+write.csv(de_cbmc_MAST[reject_cbmc_MAST, ],        file.path(out_dir, "DE_MAST_sig.csv"))
+if (length(reject_cbmc_DESeq2) > 0)
+  write.csv(de_cbmc_DESeq2[reject_cbmc_DESeq2, ], file.path(out_dir, "DE_DESeq2_sig.csv"))
+```
+
+## 6. Venn diagrams
+
+```{r}
+genes_wilcox   <- rownames(de_cbmc_wilcox)[reject_cbmc_wilcox]
+genes_negbinom <- rownames(de_cbmc_negbinom)[reject_cbmc_negbinom]
+genes_poisson  <- rownames(de_cbmc_poisson)[reject_cbmc_poisson]
+genes_LR       <- rownames(de_cbmc_LR)[reject_cbmc_LR]
+genes_MAST     <- rownames(de_cbmc_MAST)[reject_cbmc_MAST]
+genes_DESeq2   <- if (length(reject_cbmc_DESeq2) > 0) rownames(de_cbmc_DESeq2)[reject_cbmc_DESeq2] else character(0)
+
+genes_scVI  <- character(0)
+genes_scMAE <- character(0)
+if (file.exists(file.path(out_dir, "DE_scVI_sig.csv"))) {
+  d <- read.csv(file.path(out_dir, "DE_scVI_sig.csv"))
+  if ("gene" %in% names(d)) genes_scVI <- as.character(d$gene)
+}
+if (file.exists(file.path(out_dir, "DE_scMAE_sig.csv"))) {
+  d <- read.csv(file.path(out_dir, "DE_scMAE_sig.csv"))
+  if ("gene" %in% names(d)) genes_scMAE <- as.character(d$gene)
+}
+
+venn.diagram(
+  x = list(Wilcox = genes_wilcox, negbinom = genes_negbinom, Poisson = genes_poisson, LR = genes_LR, MAST = genes_MAST),
+  filename = file.path(out_dir, "Venn_cbmc_five_methods.png"),
+  col = "black", fill = c("dodgerblue", "goldenrod1", "darkorange1", "seagreen3", "orchid3"),
+  alpha = 0.5, cat.col = c("dodgerblue", "goldenrod1", "darkorange1", "seagreen3", "orchid3"),
+  cat.cex = 0.8, cat.fontface = "bold", margin = 0.05
+)
+venn.diagram(
+  x = list(Wilcox = genes_wilcox, negbinom = genes_negbinom, LR = genes_LR, MAST = genes_MAST, DESeq2 = genes_DESeq2),
+  filename = file.path(out_dir, "Venn_cbmc_with_DESeq2.png"),
+  col = "black", fill = c("dodgerblue", "goldenrod1", "seagreen3", "orchid3", "skyblue4"),
+  alpha = 0.5, cat.col = c("dodgerblue", "goldenrod1", "seagreen3", "orchid3", "skyblue4"),
+  cat.cex = 0.8, cat.fontface = "bold", margin = 0.05
+)
+venn.diagram(
+  x = list(Wilcox = genes_wilcox, negbinom = genes_negbinom, DESeq2 = genes_DESeq2),
+  filename = file.path(out_dir, "Venn_cbmc_wilcox_negbinom_DESeq2.png"),
+  col = "black", fill = c("dodgerblue", "darkorange1", "orchid3"),
+  alpha = 0.5, cat.col = c("dodgerblue", "darkorange1", "orchid3"),
+  cat.cex = 0.8, cat.fontface = "bold", margin = 0.05
+)
+if (length(genes_scVI) > 0 || length(genes_scMAE) > 0) {
+  venn.diagram(
+    x = list(Wilcox = genes_wilcox, MAST = genes_MAST, scVI = genes_scVI, scMAE = genes_scMAE),
+    filename = file.path(out_dir, "Venn_cbmc_wilcox_MAST_scVI_scMAE.png"),
+    col = "black", fill = c("dodgerblue", "orchid3", "steelblue", "darkred"),
+    alpha = 0.5, cat.col = c("dodgerblue", "orchid3", "steelblue", "darkred"),
+    cat.cex = 0.8, cat.fontface = "bold", margin = 0.05
+  )
+  venn.diagram(
+    x = list(scVI = genes_scVI, scMAE = genes_scMAE, DESeq2 = genes_DESeq2),
+    filename = file.path(out_dir, "Venn_cbmc_scVI_scMAE_DESeq2.png"),
+    col = "black", fill = c("steelblue", "darkred", "orchid3"),
+    alpha = 0.5, cat.col = c("steelblue", "darkred", "orchid3"),
+    cat.cex = 0.8, cat.fontface = "bold", margin = 0.05
+  )
+}
+```
+
+## 7. Gene enrichment (enrichR)
+
+```{r}
+sig_genes_DESeq2 <- if (length(reject_cbmc_DESeq2) > 0) rownames(de_cbmc_DESeq2)[reject_cbmc_DESeq2] else character(0)
+sig_genes_for_enrich <- if (length(sig_genes_DESeq2) > 0) sig_genes_DESeq2 else rownames(de_cbmc_MAST)[reject_cbmc_MAST]
+source_label <- if (length(sig_genes_DESeq2) > 0) "DESeq2" else "MAST"
+length(sig_genes_for_enrich)
+```
+
+```{r}
+dbs_use <- c("Reactome_2022", "GO_Molecular_Function_2021", "GO_Cellular_Component_2021",
+             "GO_Biological_Process_2021", "KEGG_2021_Human", "WikiPathway_2021_Human")
+enriched <- if (length(sig_genes_for_enrich) > 0) enrichr(sig_genes_for_enrich, dbs_use) else NULL
+if (!is.null(enriched)) summary(enriched)
+```
+
+```{r, fig.height=5, fig.width=7}
+if (!is.null(enriched) && nrow(enriched$KEGG_2021_Human) > 0)
+  plotEnrich(enriched$KEGG_2021_Human, showTerms = 20, orderBy = "Adjusted.P.value", title = paste0("KEGG (", source_label, ")"))
+```
+
+```{r, fig.height=5, fig.width=7}
+if (!is.null(enriched) && nrow(enriched$GO_Biological_Process_2021) > 0)
+  plotEnrich(enriched$GO_Biological_Process_2021, showTerms = 20, orderBy = "Adjusted.P.value", title = paste0("GO BP (", source_label, ")"))
+```

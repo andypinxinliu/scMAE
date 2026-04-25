@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Data directories (not part of release)
+Bacher*/
+Camp/
+ENGEL/
+outputs*/
+real_world_*/
+de_results_for_comparison/
+pretrained_models/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Misc
+*.csv
+*.mtx
+*.h5ad
+*.pt
+wandb/
+.claude/
