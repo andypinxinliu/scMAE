@@ -24,6 +24,8 @@ Because the architecture is gene-agnostic, a single trained model can be applied
 ```bash
 git clone https://github.com/andypinxinliu/scMAE.git
 cd scMAE
+conda create -n scmae python=3.10
+conda activate scmae
 pip install -e .
 ```
 
